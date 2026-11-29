@@ -12,7 +12,8 @@
     "REPORT_TIMEZONE": "Asia/Seoul",
     "WEEKLY_REPORT_TIME": "09:00:00",
     "WEEKLY_REPORT_WEEKDAY": "5",
-    "PUBLIC_SIGNAL_REFRESH_ENABLED": "true"
+    "PUBLIC_SIGNAL_REFRESH_ENABLED": "true",
+    "PRECOMPUTE_REPOSITORY": "ban950220-ux/account-bot-public"
   },
   "d1_databases": [
     {

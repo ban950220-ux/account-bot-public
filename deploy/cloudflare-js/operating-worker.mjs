@@ -10,6 +10,7 @@ import { requireActiveCutover, legacyReportSuppressed } from './cutover-state.mj
 import { createD1QueryBudget } from './d1-budget.mjs';
 import { createExternalRequestBudget } from './external-budget.mjs';
 import { validTimeZone, zonedParts } from './zoned-time.mjs';
+import { requestPrecompute } from './precompute-dispatch.mjs';
 
 const MAX_BODY = 64 * 1024;
 function positiveId(value) {
@@ -128,7 +129,7 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
     throw new TypeError('read-only provider factory and transport required');
   }
   return {
-    async fetch(request, env) {
+    async fetch(request, env, ctx) {
       if (new URL(request.url).pathname === '/owner/manual-input') {
         if (typeof authorizeManualOwner !== 'function' || !env?.DB) {
           return new Response('not found', { status: 404 });
@@ -172,6 +173,13 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
           return new Response('unavailable', { status: 503 });
         }
         await deliverRows(config.db, prefix, config, destination, fetcher, now);
+        // After the reply: a plan change or a computed-here precomputed command
+        // asks Actions for fresh stored replies. Never delays or fails the reply.
+        if (result.mutationAttempted || result.precomputeMiss) {
+          const asked = requestPrecompute(env, fetcher);
+          if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(asked);
+          else await asked;
+        }
         return new Response('accepted');
       } catch { return new Response('unavailable', { status: 503 }); }
     },

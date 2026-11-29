@@ -9,9 +9,10 @@ import { computeAll, storePrecomputed } from '../../deploy/cloudflare-js/precomp
 
 const CONFIG = new URL('../../deploy/cloudflare-js/wrangler.production.json', import.meta.url);
 const API = 'https://api.cloudflare.com';
-// Worker secrets this job may run without: they only carry Telegram delivery.
+// Worker secrets this job may run without: Telegram delivery and the token the
+// Worker uses to request this job. None of them changes a computed reply.
 const DELIVERY_SECRETS = new Set(['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET',
-  'TELEGRAM_ALLOWED_USER_IDS', 'TELEGRAM_CHAT_ID']);
+  'TELEGRAM_ALLOWED_USER_IDS', 'TELEGRAM_CHAT_ID', 'GITHUB_DISPATCH_TOKEN']);
 // Until the Worker reads stored reports (stage 6), only command replies are stored.
 const STORED_KINDS = new Set(['recurring', 'weekly_cmd', 'recommend']);
 

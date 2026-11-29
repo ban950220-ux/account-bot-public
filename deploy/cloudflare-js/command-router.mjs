@@ -660,7 +660,9 @@ export async function routeUpdate({ headerEntries, body, secret, allowedUserIds,
   const parsed = parse(update.message?.text || '', botUsername);
   logCommand(parsed?.command || 'none');
   if (!parsed?.command) return { status: 'IGNORED', updateId, reply: null };
-  // A reply the Actions job precomputed from unchanged data; otherwise compute it here.
+  // A reply the Actions job precomputed from unchanged data; otherwise compute it here
+  // and report the miss, so the Worker can ask for a fresh computation.
+  let precomputeMiss = false;
   if (PRECOMPUTED_COMMANDS.includes(parsed.command) && !parsed.args.length &&
       typeof gateway?.precomputedReply === 'function') {
     let stored = null;
@@ -670,12 +672,14 @@ export async function routeUpdate({ headerEntries, body, secret, allowedUserIds,
       return { status: 'READY', updateId, reply: stored,
         ...(atomicDelivery ? { mutationAttempted: false } : {}) };
     }
+    precomputeMiss = true;
   }
   const delivery = atomicDelivery ? { updateId,
     destination: String(update.message.chat.id), now: now() } : null;
   try {
     const reply = await replyFor(parsed, gateway, updateId, signal, delivery);
     return { status: reply === null ? 'IGNORED' : 'READY', updateId, reply,
+      ...(precomputeMiss ? { precomputeMiss } : {}),
       ...(atomicDelivery ? { mutationAttempted: Boolean(delivery.mutationAttempted) } : {}) };
   } catch (error) {
     if (error?.name === 'AbortError') return { status: 'CANCELLED', updateId, reply: null };

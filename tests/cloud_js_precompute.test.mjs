@@ -18,6 +18,7 @@ import { createD1Rest, statementKind } from '../deploy/cloudflare-js/d1-rest.mjs
 import { computeAll, inputFingerprint, storePrecomputed } from '../deploy/cloudflare-js/precompute.mjs';
 import { asOfLine } from '../deploy/cloudflare-js/precomputed-store.mjs';
 import { main as runPrecompute, unexpectedSecrets } from '../scripts/cloud/precompute-run.mjs';
+import { dispatchConfig } from '../deploy/cloudflare-js/precompute-dispatch.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ACCOUNT = 'a'.repeat(32);
@@ -299,4 +300,70 @@ test('the Actions runner stores command replies only and logs no reply data', as
   assert.match(lines.join(''), /중단: Worker secret 1개.*KIWOOM_MAIN_APP_KEY/);
   assert.equal(db.sqlite.prepare('SELECT count(*) AS n FROM cloud_precomputed').get().n, 0);
   assert.deepEqual(unexpectedSecrets(['TELEGRAM_CHAT_ID', 'B', 'A']), ['A', 'B']);
+});
+
+test('a miss or a plan change asks Actions to recompute, after the reply and best effort', async t => {
+  const { db, env: base } = await fixture(t);
+  const clock = { now: '2026-11-20T00:00:00.000Z' };
+  await seedPlans(db, base, clock);
+  const token = `github_pat_${'A1'.repeat(20)}`;
+  const env = { ...base, GITHUB_DISPATCH_TOKEN: token, PRECOMPUTE_REPOSITORY: 'owner/repo' };
+  const calls = [];
+  let dispatchStatus = 204;
+  const fetcher = async (url, options) => {
+    if (String(url).startsWith('https://api.github.com/')) {
+      calls.push({ url: String(url), options, sentBefore: sent.length });
+      if (dispatchStatus === 0) throw new Error('network down');
+      return { status: dispatchStatus };
+    }
+    sent.push(JSON.parse(options.body).text);
+    return { ok: true, json: async () => ({ ok: true, result: { message_id: sent.length } }) };
+  };
+  const sent = [];
+  const worker = createOperatingWorker({ requireCutover: true, now: () => clock.now, fetcher,
+    gatewayFactory: (e, _c, o) => createOperatingGateway(e, { ...o, now: () => clock.now }) });
+  let id = 9500;
+  const waits = [];
+  const ctx = { waitUntil: promise => waits.push(promise) };
+  const send = async (text, environment = env) => {
+    sent.length = 0;
+    const status = (await worker.fetch(request(id++, text), environment, ctx)).status;
+    await Promise.all(waits.splice(0));
+    return status;
+  };
+  clock.now = '2026-11-26T23:00:00.000Z';
+
+  // No stored reply: computed here, then one request for a recomputation.
+  assert.equal(await send('/모으기'), 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.github.com/repos/owner/repo/actions/workflows/precompute.yml/dispatches');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers.authorization, `Bearer ${token}`);
+  assert.deepEqual(JSON.parse(calls[0].options.body), { ref: 'master' });
+  assert.ok(calls[0].sentBefore > 0, 'the reply goes out first');
+
+  // A fresh stored reply: nothing to ask for.
+  const result = await computeAll(env, { now: () => clock.now, fetcher: async () => assert.fail() });
+  await storePrecomputed(db, result.items);
+  assert.equal(await send('/모으기'), 200);
+  assert.match(sent.join(''), /^🕘/);
+  assert.equal(calls.length, 1);
+  // Commands that are not precomputed and read-only: nothing either.
+  assert.equal(await send('/help'), 200);
+  assert.equal(calls.length, 1);
+
+  // A plan change asks, and the reply is unaffected when GitHub fails.
+  for (const [status, text] of [[204, '/모으기설정 QQQ 45'], [500, '/모으기설정 QQQ 50'], [0, '/모으기설정 QQQ 55']]) {
+    dispatchStatus = status;
+    assert.equal(await send(text), 200);
+    assert.match(sent.join(''), /QQQ/);
+  }
+  assert.equal(calls.length, 4);
+
+  // Without the token (or with a malformed one) nothing is sent.
+  dispatchStatus = 204;
+  assert.equal(await send('/모으기', base), 200);
+  assert.equal(await send('/모으기', { ...env, GITHUB_DISPATCH_TOKEN: 'short' }), 200);
+  assert.equal(calls.length, 4);
+  assert.equal(dispatchConfig({ GITHUB_DISPATCH_TOKEN: token, PRECOMPUTE_REPOSITORY: 'a/b/c' }), null);
 });
