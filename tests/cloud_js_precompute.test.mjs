@@ -17,15 +17,16 @@ import { signalSymbol, trendFromWeeklyCloses } from '../deploy/cloudflare-js/sig
 import { createD1Rest, statementKind } from '../deploy/cloudflare-js/d1-rest.mjs';
 import { computeAll, inputFingerprint, storePrecomputed } from '../deploy/cloudflare-js/precompute.mjs';
 import { asOfLine } from '../deploy/cloudflare-js/precomputed-store.mjs';
+import { main as runPrecompute, unexpectedSecrets } from '../scripts/cloud/precompute-run.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ACCOUNT = 'a'.repeat(32);
 const DATABASE = 'aa55d17f-9560-4e48-b06c-166c53a21126';
 
-async function fixture(t) {
+async function fixture(t, options = ['--manual']) {
   const path = await mkdtemp(join(tmpdir(), 'precompute-fixture-'));
   t.after(() => rm(path, { recursive: true, force: true }));
-  const result = spawnSync('python', ['-B', 'tests/cloud_bundle_fixture.py', path, '--manual'],
+  const result = spawnSync('python', ['-B', 'tests/cloud_bundle_fixture.py', path, ...options],
     { cwd: root, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }, encoding: 'utf8', maxBuffer: 1 << 26 });
   assert.equal(result.status, 0, result.stderr);
   const { archive, core } = JSON.parse(result.stdout);
@@ -262,4 +263,40 @@ test('the Worker sends a stored reply only while every condition holds', async t
   assert.match(await reply('/모으기'), new RegExp(marker));
   db.sqlite.exec('DROP TABLE cloud_precomputed');
   assert.equal(await reply('/모으기'), changed);
+});
+
+test('the Actions runner stores command replies only and logs no reply data', async t => {
+  // Production has no account fingerprint binding; the fixture without one matches it.
+  const { db, env } = await fixture(t, ['--manual', '--portfolio-null']);
+  const clock = { now: '2026-11-20T00:00:00.000Z' };
+  await seedPlans(db, env, clock);
+  const rest = restFetcher(db);
+  let secrets = ['TELEGRAM_ALLOWED_USER_IDS', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'TELEGRAM_WEBHOOK_SECRET'];
+  const fetcher = async (url, options) => {
+    if (String(url).endsWith('/workers/scripts/account-bot-production/secrets')) {
+      return { ok: true, status: 200, json: async () => ({ success: true,
+        result: secrets.map(name => ({ name, type: 'secret_text' })) }) };
+    }
+    return rest(url, options);
+  };
+  const lines = [];
+  const vars = { CLOUDFLARE_API_TOKEN: 'fixture-token', CLOUDFLARE_ACCOUNT_ID: ACCOUNT };
+  const now = () => '2026-11-26T22:10:00.000Z';
+  assert.equal(await runPrecompute({ env: vars, fetcher, log: line => lines.push(line), now }), 0);
+  const stored = db.sqlite.prepare('SELECT kind, period_key, computed_at FROM cloud_precomputed ORDER BY kind').all();
+  assert.deepEqual(stored.map(row => row.kind), ['recommend', 'recurring', 'weekly_cmd']);
+  assert.ok(stored.every(row => row.period_key === '' && row.computed_at === now()));
+  const log = lines.join('\n');
+  assert.match(log, /daily_report: \d+자 저장 안 함/);
+  assert.match(log, /완료: 3건 저장/);
+  for (const secret of ['QQQ', 'NVDA', 'MTEST', '$', '원', 'Thesis', '<b>']) assert.ok(!log.includes(secret), secret);
+
+  // A secret the job cannot reproduce stops it before anything is read or stored.
+  db.sqlite.exec('DELETE FROM cloud_precomputed');
+  secrets = [...secrets, 'KIWOOM_MAIN_APP_KEY'];
+  lines.length = 0;
+  assert.equal(await runPrecompute({ env: vars, fetcher, log: line => lines.push(line), now }), 2);
+  assert.match(lines.join(''), /중단: Worker secret 1개.*KIWOOM_MAIN_APP_KEY/);
+  assert.equal(db.sqlite.prepare('SELECT count(*) AS n FROM cloud_precomputed').get().n, 0);
+  assert.deepEqual(unexpectedSecrets(['TELEGRAM_CHAT_ID', 'B', 'A']), ['A', 'B']);
 });
