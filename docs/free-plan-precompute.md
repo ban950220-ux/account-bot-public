@@ -473,3 +473,13 @@ Cloudflare Worker
   - Python 233개 통과·1개 건너뜀
   - ruff, 이관 점검 통과
   - 번들 317.01 KiB
+
+### B안 배포 (2026-11-29)
+
+- 사용자가 GitHub fine-grained token을 만들어 Worker secret `GITHUB_DISPATCH_TOKEN`에 넣었다(사용자 보고).
+- Actions `deploy` run #36 (master `161da53`)
+  - Worker 테스트 통과
+  - 새 버전 `435d036b-ef74-4f6c-b610-6460d14a8015` 운영 100%
+  - webhook 무인증 POST 403
+- 되돌릴 직전 버전: `873d542c-f689-46aa-830f-81821b759bbe`
+- 남은 확인: 실제 요청이 `precompute` 실행을 만드는지(실행 기록의 이벤트가 `workflow_dispatch`이고 Worker 요청 직후에 생기는지)
