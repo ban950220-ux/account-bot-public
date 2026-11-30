@@ -19,6 +19,7 @@ import { computeAll, inputFingerprint, storePrecomputed } from '../deploy/cloudf
 import { asOfLine } from '../deploy/cloudflare-js/precomputed-store.mjs';
 import { main as runPrecompute, unexpectedSecrets } from '../scripts/cloud/precompute-run.mjs';
 import { dispatchConfig } from '../deploy/cloudflare-js/precompute-dispatch.mjs';
+import { logTag } from '../deploy/cloudflare-js/command-router.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ACCOUNT = 'a'.repeat(32);
@@ -332,6 +333,10 @@ test('a miss or a plan change asks Actions to recompute, after the reply and bes
     return status;
   };
   clock.now = '2026-11-26T23:00:00.000Z';
+  const logged = [];
+  const original = console.log;
+  console.log = line => { if (/^(pre|dispatch)=/.test(line)) logged.push(line); };
+  t.after(() => { console.log = original; });
 
   // No stored reply: computed here, then one request for a recomputation.
   assert.equal(await send('/모으기'), 200);
@@ -341,6 +346,7 @@ test('a miss or a plan change asks Actions to recompute, after the reply and bes
   assert.equal(calls[0].options.headers.authorization, `Bearer ${token}`);
   assert.deepEqual(JSON.parse(calls[0].options.body), { ref: 'master' });
   assert.ok(calls[0].sentBefore > 0, 'the reply goes out first');
+  assert.deepEqual(logged.splice(0), ['pre=miss', 'dispatch=ok']);
 
   // A fresh stored reply: nothing to ask for.
   const result = await computeAll(env, { now: () => clock.now, fetcher: async () => assert.fail() });
@@ -348,6 +354,7 @@ test('a miss or a plan change asks Actions to recompute, after the reply and bes
   assert.equal(await send('/모으기'), 200);
   assert.match(sent.join(''), /^🕘/);
   assert.equal(calls.length, 1);
+  assert.deepEqual(logged.splice(0), ['pre=hit']);
   // Commands that are not precomputed and read-only: nothing either.
   assert.equal(await send('/help'), 200);
   assert.equal(calls.length, 1);
@@ -359,11 +366,15 @@ test('a miss or a plan change asks Actions to recompute, after the reply and bes
     assert.match(sent.join(''), /QQQ/);
   }
   assert.equal(calls.length, 4);
+  assert.deepEqual(logged.splice(0), ['dispatch=ok', 'dispatch=fail', 'dispatch=fail']);
 
   // Without the token (or with a malformed one) nothing is sent.
   dispatchStatus = 204;
   assert.equal(await send('/모으기', base), 200);
   assert.equal(await send('/모으기', { ...env, GITHUB_DISPATCH_TOKEN: 'short' }), 200);
   assert.equal(calls.length, 4);
+  assert.deepEqual(logged.splice(0), ['pre=miss', 'dispatch=off', 'pre=miss', 'dispatch=off']);
+  logTag('pre', 'secret-value'); logTag('other', 'hit');
+  assert.deepEqual(logged, []);
   assert.equal(dispatchConfig({ GITHUB_DISPATCH_TOKEN: token, PRECOMPUTE_REPOSITORY: 'a/b/c' }), null);
 });

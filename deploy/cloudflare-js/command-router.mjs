@@ -651,6 +651,14 @@ export function logCommand(name) {
   if (/^[a-z_]{1,40}$/.test(name)) console.log(`cmd=${name}`);
 }
 
+// Fixed markers only: whether a stored reply was used and whether a recompute
+// request went out. Never a value from the request or the data.
+const LOG_TAGS = new Map([['pre', new Set(['hit', 'miss'])],
+  ['dispatch', new Set(['ok', 'fail', 'off'])]]);
+export function logTag(key, value) {
+  if (LOG_TAGS.get(key)?.has(value)) console.log(`${key}=${value}`);
+}
+
 export async function routeUpdate({ headerEntries, body, secret, allowedUserIds,
   botUsername = null, gateway, signal, atomicDelivery = false,
   now = () => new Date().toISOString() }) {
@@ -668,6 +676,7 @@ export async function routeUpdate({ headerEntries, body, secret, allowedUserIds,
     let stored = null;
     try { stored = await gateway.precomputedReply(COMMAND_KINDS[parsed.command]); }
     catch { /* Fall back to computing the reply. */ }
+    logTag('pre', stored ? 'hit' : 'miss');
     if (stored) {
       return { status: 'READY', updateId, reply: stored,
         ...(atomicDelivery ? { mutationAttempted: false } : {}) };

@@ -1,6 +1,6 @@
 // Production-boundary candidate. External read-only providers are injected; no default credentials.
 import { admittedUpdateId, dueJobs } from './boundary.mjs';
-import { logCommand, routeUpdate, weeklyExtras } from './command-router.mjs';
+import { logCommand, logTag, routeUpdate, weeklyExtras } from './command-router.mjs';
 import { buildPeriodicReport } from './periodic-report.mjs';
 import { beginSend, enqueueReportChunks, enqueueUpdateChunks, finishSend } from './outbox.mjs';
 import { sendTelegramOnce, splitTelegramMessage } from './telegram-transport.mjs';
@@ -10,7 +10,7 @@ import { requireActiveCutover, legacyReportSuppressed } from './cutover-state.mj
 import { createD1QueryBudget } from './d1-budget.mjs';
 import { createExternalRequestBudget } from './external-budget.mjs';
 import { validTimeZone, zonedParts } from './zoned-time.mjs';
-import { requestPrecompute } from './precompute-dispatch.mjs';
+import { dispatchConfig, requestPrecompute } from './precompute-dispatch.mjs';
 
 const MAX_BODY = 64 * 1024;
 function positiveId(value) {
@@ -176,7 +176,8 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
         // After the reply: a plan change or a computed-here precomputed command
         // asks Actions for fresh stored replies. Never delays or fails the reply.
         if (result.mutationAttempted || result.precomputeMiss) {
-          const asked = requestPrecompute(env, fetcher);
+          const asked = dispatchConfig(env) ? requestPrecompute(env, fetcher)
+            .then(ok => logTag('dispatch', ok ? 'ok' : 'fail')) : Promise.resolve(logTag('dispatch', 'off'));
           if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(asked);
           else await asked;
         }
