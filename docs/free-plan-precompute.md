@@ -511,3 +511,6 @@ Cloudflare Worker
   - Python 233개 통과·1개 건너뜀
   - ruff, 이관 점검 통과
   - 로그 필터를 로컬 가짜 응답으로 확인했다.
+- 배포: Actions `deploy` run #39 (master `8d68c8b`)
+  - 새 버전 `10eb1299-0de1-49b6-a15f-aef3a6e0b7d8` 운영 100%, webhook 403
+  - 직전 버전 `435d036b-ef74-4f6c-b610-6460d14a8015`
