@@ -91,6 +91,9 @@ jobs:
           echo "WORKER_URL=https://$WORKER.$sub.workers.dev" >> "$GITHUB_ENV"
           echo "Worker URL: https://$WORKER.$sub.workers.dev"
           npx wrangler versions list --config "$CONFIG" 2>&1 | sed -E "$REDACT" | tail -n 30
+          # Cron triggers (UTC) as stored on the Worker; read-only here.
+          api "/workers/scripts/$WORKER/schedules" |
+            jq -r '"cron: " + ([.result.schedules[].cron] | join(" | "))'
           # D1 access (read-only): migrate needs a Time Travel bookmark and queries.
           db_id=$(jq -r '.d1_databases[0].database_id' "$CONFIG")
           d1url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$db_id"
