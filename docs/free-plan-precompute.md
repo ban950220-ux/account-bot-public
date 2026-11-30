@@ -559,3 +559,18 @@ Cloudflare Worker
   - ruff, 이관 점검 통과
   - 번들 318.38 KiB
 - 참고: master에 올리면 Actions 실행 스크립트가 바로 새 동작(보고서 저장, 신호 갱신)으로 돈다. 배포 전 Worker는 저장된 보고서를 읽지 않으므로 영향이 없다.
+
+### 6단계 배포와 cron 실패 (2026-11-30)
+
+- Actions `deploy` (master `5499203`)
+  - 새 버전 `93525b46-afc4-4d46-b611-ce716aca7b04` 운영 100%, webhook 403
+  - 직전 버전 `10eb1299-0de1-49b6-a15f-aef3a6e0b7d8`
+- Actions `cron`이 실패했다. 기존 트리거 2개는 그대로다.
+  - Cloudflare 오류 10072: "This account has reached the Workers Free limit of 5 cron triggers per account"
+  - Free는 **계정 전체**에서 cron 트리거가 5개까지다. 같은 계정의 다른 Worker가 이미 쓰고 있어 2개를 더 넣을 수 없다.
+  - `cron` 동작이 실패할 때 Cloudflare 오류 코드와 메시지를 출력하도록 고쳤다.
+- 지금 상태
+  - 08:00 일간보는 2시간 안의 저장본이 있으면 쓰고, 없으면 직접 계산한다.
+  - 저장본은 GitHub 예약 실행 또는 명령 뒤 재계산 요청으로 만들어진다.
+  - 신호 갱신은 Actions에서만 한다.
+- 대안: 사용자에게 보고하고 결정을 받는다.
