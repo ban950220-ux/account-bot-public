@@ -267,7 +267,7 @@ test('the Worker sends a stored reply only while every condition holds', async t
   assert.equal(await reply('/모으기'), changed);
 });
 
-test('the Actions runner stores command replies only and logs no reply data', async t => {
+test('the Actions runner refreshes signals, stores replies and reports, and logs no reply data', async t => {
   // Production has no account fingerprint binding; the fixture without one matches it.
   const { db, env } = await fixture(t, ['--manual', '--portfolio-null']);
   const clock = { now: '2026-11-20T00:00:00.000Z' };
@@ -283,21 +283,33 @@ test('the Actions runner stores command replies only and logs no reply data', as
   };
   const lines = [];
   const vars = { CLOUDFLARE_API_TOKEN: 'fixture-token', CLOUDFLARE_ACCOUNT_ID: ACCOUNT };
-  const now = () => '2026-11-26T22:10:00.000Z';
-  assert.equal(await runPrecompute({ env: vars, fetcher, log: line => lines.push(line), now }), 0);
+  const now = () => '2026-11-26T22:46:00.000Z';
+  const closes = Array.from({ length: 261 }, (_, i) => 100 + i / 3);
+  const publicHosts = [];
+  const publicFetcher = async url => {
+    publicHosts.push(new URL(url).host);
+    const body = String(url).includes('/v8/finance/chart/')
+      ? { chart: { result: [{ meta: { instrumentType: 'ETF' }, indicators: { adjclose: [{ adjclose: closes }] } }] } }
+      : { timeseries: { result: [] } };
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => body };
+  };
+  assert.equal(await runPrecompute({ env: vars, fetcher, publicFetcher, log: line => lines.push(line), now }), 0);
+  assert.ok(publicHosts.length > 0 && publicHosts.every(host => host === 'query1.finance.yahoo.com'));
   const stored = db.sqlite.prepare('SELECT kind, period_key, computed_at FROM cloud_precomputed ORDER BY kind').all();
-  assert.deepEqual(stored.map(row => row.kind), ['recommend', 'recurring', 'weekly_cmd']);
-  assert.ok(stored.every(row => row.period_key === '' && row.computed_at === now()));
+  assert.deepEqual(stored.map(row => [row.kind, row.period_key]), [['daily_report', 'daily:20261127'],
+    ['recommend', ''], ['recurring', ''], ['weekly_cmd', '']]);
+  assert.ok(stored.every(row => row.computed_at === now()));
   const log = lines.join('\n');
-  assert.match(log, /daily_report: \d+자 저장 안 함/);
-  assert.match(log, /완료: 3건 저장/);
+  assert.match(log, /신호 갱신: \d+개 갱신, 실패 0, 남음 0\/\d+/);
+  assert.match(log, /daily_report: \d+자 저장/);
+  assert.match(log, /완료: 4건 저장/);
   for (const secret of ['QQQ', 'NVDA', 'MTEST', '$', '원', 'Thesis', '<b>']) assert.ok(!log.includes(secret), secret);
 
   // A secret the job cannot reproduce stops it before anything is read or stored.
   db.sqlite.exec('DELETE FROM cloud_precomputed');
   secrets = [...secrets, 'KIWOOM_MAIN_APP_KEY'];
   lines.length = 0;
-  assert.equal(await runPrecompute({ env: vars, fetcher, log: line => lines.push(line), now }), 2);
+  assert.equal(await runPrecompute({ env: vars, fetcher, publicFetcher, log: line => lines.push(line), now }), 2);
   assert.match(lines.join(''), /중단: Worker secret 1개.*KIWOOM_MAIN_APP_KEY/);
   assert.equal(db.sqlite.prepare('SELECT count(*) AS n FROM cloud_precomputed').get().n, 0);
   assert.deepEqual(unexpectedSecrets(['TELEGRAM_CHAT_ID', 'B', 'A']), ['A', 'B']);
@@ -377,4 +389,62 @@ test('a miss or a plan change asks Actions to recompute, after the reply and bes
   logTag('pre', 'secret-value'); logTag('other', 'hit');
   assert.deepEqual(logged, []);
   assert.equal(dispatchConfig({ GITHUB_DISPATCH_TOKEN: token, PRECOMPUTE_REPOSITORY: 'a/b/c' }), null);
+});
+
+test('fifteen minutes before a report the Worker only asks for its precomputation', async () => {
+  const { precomputeDue } = await import('../deploy/cloudflare-js/boundary.mjs');
+  const due = at => precomputeDue(at, 'Asia/Seoul', '08:00:00', '09:00:00', 5);
+  assert.equal(due('2026-11-26T22:45:00.000Z'), true);   // Fri 07:45 KST
+  assert.equal(due('2026-11-27T23:45:30.000Z'), true);   // Sat 08:45 KST
+  assert.equal(due('2026-11-27T22:45:00.000Z'), false);  // Sat 07:45 KST: no daily report
+  assert.equal(due('2026-11-28T22:45:00.000Z'), false);  // Sun 07:45 KST
+  assert.equal(due('2026-11-26T23:00:00.000Z'), false);  // the report minute itself
+  assert.equal(due('2026-11-26T22:44:00.000Z'), false);
+});
+
+test('scheduled reports use a stored copy when valid and never fetch public data', async t => {
+  const { db, env: base } = await fixture(t);
+  const clock = { now: '2026-11-20T00:00:00.000Z' };
+  await seedPlans(db, base, clock);
+  const token = `github_pat_${'B2'.repeat(20)}`;
+  const env = { ...base, GITHUB_DISPATCH_TOKEN: token, PRECOMPUTE_REPOSITORY: 'owner/repo' };
+  const sent = [];
+  const dispatches = [];
+  const logged = [];
+  const original = console.log;
+  console.log = line => { if (/^(pre|dispatch|cmd)=/.test(line)) logged.push(line); };
+  t.after(() => { console.log = original; });
+  const worker = createOperatingWorker({ requireCutover: true, now: () => clock.now,
+    fetcher: async (url, options) => {
+      if (String(url).startsWith('https://api.github.com/')) { dispatches.push(String(url)); return { status: 204 }; }
+      sent.push(JSON.parse(options.body).text);
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: sent.length } }) };
+    },
+    providerFetcher: async () => assert.fail('no public fetch in scheduled runs'),
+    gatewayFactory: (e, _c, o) => createOperatingGateway(e, { ...o, now: () => clock.now }) });
+  const run = async at => { clock.now = at; await worker.scheduled({ scheduledTime: Date.parse(at) }, env); };
+
+  // Friday 07:45 KST: one request, nothing sent.
+  await run('2026-11-26T22:45:00.000Z');
+  assert.deepEqual(dispatches, ['https://api.github.com/repos/owner/repo/actions/workflows/precompute.yml/dispatches']);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(logged.splice(0), ['cmd=precompute_request', 'dispatch=ok']);
+  await worker.scheduled({ scheduledTime: Date.parse('2026-11-26T22:45:00.000Z') }, base);
+  assert.deepEqual(logged.splice(0), ['cmd=precompute_request', 'dispatch=off']);
+
+  // The Actions job stores the report at 07:46; 08:00 sends that copy.
+  const result = await computeAll(env, { now: () => '2026-11-26T22:46:00.000Z', fetcher: async () => assert.fail() });
+  await storePrecomputed(db, result.items);
+  const marker = '\u2063stored';
+  db.sqlite.exec(`UPDATE cloud_precomputed SET body = body || '${marker}' WHERE kind = 'daily_report'`);
+  await run('2026-11-26T23:00:00.000Z');
+  assert.equal(sent.join(''), result.items.find(item => item.kind === 'daily_report').body + marker);
+  assert.deepEqual(logged.splice(0), ['cmd=daily', 'pre=hit']);
+
+  // Saturday 09:00 KST with no stored weekly report: computed here as before.
+  sent.length = 0;
+  await run('2026-11-28T00:00:00.000Z');
+  assert.ok(sent.length > 0 && !sent.join('').includes(marker));
+  assert.deepEqual(logged.splice(0), ['cmd=weekly', 'pre=miss']);
+  assert.equal(dispatches.length, 1);
 });

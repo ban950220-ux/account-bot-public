@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { createD1Rest } from '../../deploy/cloudflare-js/d1-rest.mjs';
 import { computeAll, storePrecomputed } from '../../deploy/cloudflare-js/precompute.mjs';
+import { createOperatingGateway } from '../../deploy/cloudflare-js/operating-gateway.mjs';
 
 const CONFIG = new URL('../../deploy/cloudflare-js/wrangler.production.json', import.meta.url);
 const API = 'https://api.cloudflare.com';
@@ -13,14 +14,17 @@ const API = 'https://api.cloudflare.com';
 // Worker uses to request this job. None of them changes a computed reply.
 const DELIVERY_SECRETS = new Set(['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET',
   'TELEGRAM_ALLOWED_USER_IDS', 'TELEGRAM_CHAT_ID', 'GITHUB_DISPATCH_TOKEN']);
-// Until the Worker reads stored reports (stage 6), only command replies are stored.
-const STORED_KINDS = new Set(['recurring', 'weekly_cmd', 'recommend']);
+const STORED_KINDS = new Set(['recurring', 'weekly_cmd', 'recommend', 'daily_report', 'weekly_report']);
+const SIGNAL_HOST = 'https://query1.finance.yahoo.com/';
+const SIGNAL_ROUNDS = 3;
+const SIGNAL_BUDGET = 40;
 
 export function unexpectedSecrets(names) {
   return names.filter(name => !DELIVERY_SECRETS.has(name)).sort();
 }
 
-export async function main({ env: vars = process.env, fetcher = fetch, log = console.log, now } = {}) {
+export async function main({ env: vars = process.env, fetcher = fetch, publicFetcher = fetch,
+  log = console.log, now } = {}) {
   const token = vars.CLOUDFLARE_API_TOKEN;
   const accountId = vars.CLOUDFLARE_ACCOUNT_ID;
   if (!token || !accountId) throw new Error('Cloudflare credentials unavailable');
@@ -44,6 +48,26 @@ export async function main({ env: vars = process.env, fetcher = fetch, log = con
   const db = createD1Rest({ accountId, databaseId: config.d1_databases[0].database_id, token, fetcher });
   const env = { ...config.vars, DB: db };
   const started = Date.now();
+  // Public trend/valuation signals (moved here from the Worker's scheduled run):
+  // the stalest first, public Yahoo endpoints only. Failures leave older scores.
+  if (env.PUBLIC_SIGNAL_REFRESH_ENABLED === 'true') {
+    const yahooOnly = async (url, options) => {
+      if (!String(url).startsWith(SIGNAL_HOST)) throw new Error('no external source in precompute');
+      return publicFetcher(url, options);
+    };
+    const gateway = await createOperatingGateway(env, { fetcher: yahooOnly, ...(now ? { now } : {}) });
+    const plans = await gateway.listPlans(true);
+    let total = { refreshed: 0, failed: 0, remaining: 0, symbols: 0, reasons: new Set() };
+    for (let round = 0; round < SIGNAL_ROUNDS; round += 1) {
+      const result = await gateway.signals.refresh(plans, SIGNAL_BUDGET);
+      total = { refreshed: total.refreshed + result.refreshed, failed: total.failed + result.failed,
+        remaining: result.remaining, symbols: result.symbols,
+        reasons: new Set([...total.reasons, ...result.reasons]) };
+      if (!result.refreshed || !result.remaining) break;
+    }
+    log(`신호 갱신: ${total.refreshed}개 갱신, 실패 ${total.failed}, 남음 ${total.remaining}/${total.symbols}` +
+      (total.reasons.size ? ` (${[...total.reasons].sort().join(', ')})` : ''));
+  }
   // No public market provider is enabled in production; refuse any other host.
   const result = await computeAll(env, { ...(now ? { now } : {}), fetcher: async () => {
     throw new Error('no external source in precompute');

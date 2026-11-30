@@ -1,5 +1,5 @@
 // Production-boundary candidate. External read-only providers are injected; no default credentials.
-import { admittedUpdateId, dueJobs } from './boundary.mjs';
+import { admittedUpdateId, dueJobs, precomputeDue } from './boundary.mjs';
 import { logCommand, logTag, routeUpdate, weeklyExtras } from './command-router.mjs';
 import { buildPeriodicReport } from './periodic-report.mjs';
 import { beginSend, enqueueReportChunks, enqueueUpdateChunks, finishSend } from './outbox.mjs';
@@ -11,6 +11,7 @@ import { createD1QueryBudget } from './d1-budget.mjs';
 import { createExternalRequestBudget } from './external-budget.mjs';
 import { validTimeZone, zonedParts } from './zoned-time.mjs';
 import { dispatchConfig, requestPrecompute } from './precompute-dispatch.mjs';
+import { usablePrecomputed } from './precomputed-store.mjs';
 
 const MAX_BODY = 64 * 1024;
 function positiveId(value) {
@@ -193,6 +194,13 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
       const config = operatingConfig(env);
       const scheduledAt = new Date(event.scheduledTime).toISOString();
       if (requireCutover) await requireActiveCutover(env, config, { scheduledAt });
+      if (precomputeDue(scheduledAt, config.timezone, config.dailyTime, config.weeklyTime,
+          config.weeklyWeekday)) {
+        logCommand('precompute_request');
+        if (!dispatchConfig(env)) { logTag('dispatch', 'off'); return; }
+        logTag('dispatch', await requestPrecompute(env, sendFetcher) ? 'ok' : 'fail');
+        return;
+      }
       const jobs = dueJobs(scheduledAt, config.timezone,
         config.dailyTime, config.weeklyTime, config.weeklyWeekday);
       if (!jobs.length) return;
@@ -219,7 +227,16 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
           const claim = await config.db.prepare(`SELECT period_key FROM cloud_report_claims
             WHERE period_key = ?`).bind(key).first();
           if (claim) throw new Error('report claim without outbox');
-          const report = await buildReportText(job, gateway);
+          // A copy the Actions job stored for this period from unchanged data, or
+          // the report computed here as before.
+          let stored = null;
+          if (job === 'daily' || job === 'weekly') {
+            try {
+              stored = await usablePrecomputed(config.db, `${job}_report`, { now: now(), periodKey: key });
+            } catch { /* Compute it here. */ }
+            logTag('pre', stored ? 'hit' : 'miss');
+          }
+          const report = stored ? stored.body : await buildReportText(job, gateway);
           const chunks = splitTelegramMessage(report);
           // Reserve enqueue batch, outbox read, and begin/finish for every chunk
           // before claiming the period or making the first external send.
@@ -230,15 +247,7 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
         await deliverRows(config.db, prefix, config, config.chat, sendFetcher, now,
           { d1Budget: budget, externalBudget });
       }
-      // After delivery, spend what is left of this event's budgets on the stalest
-      // signals. A failure here can never affect a report that was already sent.
-      if (gateway.signalRefreshEnabled && gateway.signals) {
-        try {
-          const room = Math.min(16, 50 - externalBudget.used - 2);
-          budget.assertAvailable(4);
-          if (room > 0) await gateway.signals.refresh(await gateway.listPlans(true), room);
-        } catch { /* Next event retries the same stale symbols. */ }
-      }
+      // Public signals are refreshed by the Actions precompute job, not here.
     },
   };
 }

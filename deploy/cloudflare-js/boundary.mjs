@@ -58,3 +58,15 @@ export function dueJobs(utcIso, timezoneName, dailyTime, weeklyTime, weeklyWeekd
   if (weekday === weeklyWeekday && clock === normalizeTime(weeklyTime)) jobs.push('weekly');
   return jobs;
 }
+
+// Fifteen minutes before each scheduled report the Worker asks Actions to
+// precompute it, so the report itself can be sent from a stored copy.
+export const PRECOMPUTE_LEAD_MINUTES = 15;
+export function precomputeDue(utcIso, timezoneName, dailyTime, weeklyTime, weeklyWeekday) {
+  const at = new Date(utcIso);
+  if (Number.isNaN(at.getTime())) throw new TypeError('invalid timestamp');
+  at.setUTCSeconds(0, 0);
+  const ahead = new Date(at.getTime() + PRECOMPUTE_LEAD_MINUTES * 60000).toISOString();
+  return dueJobs(ahead, timezoneName, dailyTime, weeklyTime, weeklyWeekday)
+    .some(job => job === 'daily' || job === 'weekly');
+}

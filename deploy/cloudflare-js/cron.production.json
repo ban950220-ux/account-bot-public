@@ -1,0 +1,4 @@
+{
+  "comment": "Worker cron triggers (UTC). 23:00 SUN-THU = weekday 08:00 KST daily report; 00:00 SAT = Saturday 09:00 KST weekly report; 22:45 SUN-THU and 23:45 FRI = 15 minutes earlier, the Worker asks Actions to precompute the report. Applied only by the Deploy Worker 'cron' action, which never removes an existing trigger.",
+  "crons": ["0 23 * * SUN-THU", "0 0 * * SAT", "45 22 * * SUN-THU", "45 23 * * FRI"]
+}

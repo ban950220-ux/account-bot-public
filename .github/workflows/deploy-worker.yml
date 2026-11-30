@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "check: read-only status · deploy: test, upload and deploy master · rollback: redeploy version_id · migrate: apply one additive D1 migration"
+        description: "check: read-only status · deploy: test, upload and deploy master · rollback: redeploy version_id · migrate: apply one additive D1 migration · cron: add the triggers in cron.production.json"
         type: choice
-        options: [check, deploy, rollback, migrate, metrics, logs]
+        options: [check, deploy, rollback, migrate, metrics, logs, cron]
         default: check
         required: true
       version_id:
@@ -193,6 +193,27 @@ jobs:
              ([$ev[] | (.["$metadata"].message // .source.message // .message // "") |
                tostring | select(test("^(cmd=[a-z_]{1,40}|pre=(hit|miss)|dispatch=(ok|fail|off))$"))] | unique | join(","))]
             | @tsv' <<<"$json" | sort | head -100
+
+      # Cron triggers from deploy/cloudflare-js/cron.production.json. Additive only:
+      # every trigger on the Worker now must still be in the file.
+      - name: Apply cron triggers
+        if: inputs.action == 'cron'
+        run: |
+          set -euo pipefail
+          url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER/schedules"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'content-type: application/json')
+          current=$(curl -fsS "${auth[@]}" "$url" | jq -c '[.result.schedules[].cron] | sort')
+          desired=$(jq -c '.crons | sort' deploy/cloudflare-js/cron.production.json)
+          echo "현재: $current"; echo "목표: $desired"
+          missing=$(jq -nc --argjson c "$current" --argjson d "$desired" '$c - $d')
+          [ "$missing" = "[]" ] || { echo "기존 트리거를 지울 수 없습니다: $missing"; exit 1; }
+          [ "$current" = "$desired" ] && { echo "변경 없음"; exit 0; }
+          curl -fsS -X PUT "${auth[@]}" "$url" \
+            --data "$(jq -c '[.crons[] | {cron: .}]' deploy/cloudflare-js/cron.production.json)" |
+            jq -e '.success' > /dev/null
+          after=$(curl -fsS "${auth[@]}" "$url" | jq -c '[.result.schedules[].cron] | sort')
+          echo "적용 후: $after"
+          [ "$after" = "$desired" ] || { echo "적용 결과가 목표와 다릅니다"; exit 1; }
 
       # Additive migrations only. A Time Travel bookmark taken first is the restore
       # point; no data is exported (logs of this public repository are public).
