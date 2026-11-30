@@ -595,3 +595,12 @@ Cloudflare Worker
   - 네트워크 차단 상태에서 JS 191개 통과
   - Python 233개 통과·1개 건너뜀
   - ruff 통과
+- 적용: Actions `cron` 성공
+  - 교체: `0 23 * * SUN-THU` → `0,45 22-23 * * SUN-FRI`
+  - 적용 후: `["0 0 * * SAT","0,45 22-23 * * SUN-FRI"]`
+- 남은 확인(다음 평일 아침)
+  - 07:45 `cmd=precompute_request`, `dispatch=ok`
+  - 이어서 `precompute` 실행과 보고서 저장
+  - 08:00 `cmd=daily`, `pre=hit`
+  - 일간보 1회 도착
+  - CPU
