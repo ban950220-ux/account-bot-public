@@ -194,8 +194,9 @@ jobs:
                tostring | select(test("^(cmd=[a-z_]{1,40}|pre=(hit|miss)|dispatch=(ok|fail|off))$"))] | unique | join(","))]
             | @tsv' <<<"$json" | sort | head -100
 
-      # Cron triggers from deploy/cloudflare-js/cron.production.json. Additive only:
-      # every trigger on the Worker now must still be in the file.
+      # Cron triggers from deploy/cloudflare-js/cron.production.json. Every trigger on
+      # the Worker now must still be in the file, or be named in its 'replaces' map
+      # with a replacement that is in the file.
       - name: Apply cron triggers
         if: inputs.action == 'cron'
         run: |
@@ -205,8 +206,12 @@ jobs:
           current=$(curl -fsS "${auth[@]}" "$url" | jq -c '[.result.schedules[].cron] | sort')
           desired=$(jq -c '.crons | sort' deploy/cloudflare-js/cron.production.json)
           echo "현재: $current"; echo "목표: $desired"
-          missing=$(jq -nc --argjson c "$current" --argjson d "$desired" '$c - $d')
+          replaces=$(jq -c '.replaces // {}' deploy/cloudflare-js/cron.production.json)
+          missing=$(jq -nc --argjson c "$current" --argjson d "$desired" --argjson r "$replaces" \
+            '[$c[] | . as $x | select($d | any(. == $x) | not) | select(($r[$x] // null) as $n | $n == null or ($d | any(. == $n) | not))]')
           [ "$missing" = "[]" ] || { echo "기존 트리거를 지울 수 없습니다: $missing"; exit 1; }
+          jq -nc --argjson c "$current" --argjson d "$desired" --argjson r "$replaces" \
+            '[$c[] | . as $x | select($d | any(. == $x) | not) | "교체: \($x) → \($r[$x])"] | .[]' -r
           [ "$current" = "$desired" ] && { echo "변경 없음"; exit 0; }
           out=$(curl -sS -X PUT "${auth[@]}" "$url" \
             --data "$(jq -c '[.crons[] | {cron: .}]' deploy/cloudflare-js/cron.production.json)")
