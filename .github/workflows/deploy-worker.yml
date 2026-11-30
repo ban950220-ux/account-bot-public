@@ -208,9 +208,10 @@ jobs:
           missing=$(jq -nc --argjson c "$current" --argjson d "$desired" '$c - $d')
           [ "$missing" = "[]" ] || { echo "기존 트리거를 지울 수 없습니다: $missing"; exit 1; }
           [ "$current" = "$desired" ] && { echo "변경 없음"; exit 0; }
-          curl -fsS -X PUT "${auth[@]}" "$url" \
-            --data "$(jq -c '[.crons[] | {cron: .}]' deploy/cloudflare-js/cron.production.json)" |
-            jq -e '.success' > /dev/null
+          out=$(curl -sS -X PUT "${auth[@]}" "$url" \
+            --data "$(jq -c '[.crons[] | {cron: .}]' deploy/cloudflare-js/cron.production.json)")
+          jq -e '.success' <<<"$out" > /dev/null ||
+            { echo "적용 실패: $(jq -c '[.errors[]? | {code, message}]' <<<"$out")"; exit 1; }
           after=$(curl -fsS "${auth[@]}" "$url" | jq -c '[.result.schedules[].cron] | sort')
           echo "적용 후: $after"
           [ "$after" = "$desired" ] || { echo "적용 결과가 목표와 다릅니다"; exit 1; }
