@@ -239,6 +239,24 @@ pinned in the root `package.json`.
 - `deploy`: Worker tests, `versions upload`, `versions deploy <id>@100%`, then
   confirms the new version is at 100% and an unauthenticated webhook POST gets 403.
 - `rollback`: `versions deploy <version_id>@100%` with the same checks.
+- `migrate`: one additive SQL file from `deploy/cloudflare/migrations`, after a
+  D1 Time Travel bookmark; row counts are compared before and after.
+- `metrics` / `logs`: per-status CPU over 7 days, and per-request CPU with the
+  command name and the `pre=` / `dispatch=` markers. Weekly check: no
+  `exceededResources`.
+- `cron`: applies `cron.production.json`; an existing trigger may only go away
+  when the file's `replaces` names its replacement.
+
+### Precomputed replies (Workers Free CPU)
+
+`.github/workflows/precompute.yml` runs `scripts/cloud/precompute-run.mjs` in
+Actions: it refreshes public signals and stores `/recurring`, `/weekly`,
+`/recommend` and the day's report in `cloud_precomputed` through the D1 REST
+API (writes limited to derived tables). The Worker sends a stored reply only
+while its input fingerprint matches and it is at most two hours old, otherwise
+computes it as before, and asks for a recomputation (Worker secret
+`GITHUB_DISPATCH_TOKEN`) after plan changes, misses and 15 minutes before each
+report. Design, measurements and operations: `docs/free-plan-precompute.md`.
 
 It never uses `wrangler deploy`, so cron triggers and Worker secrets are not
 rewritten. No Telegram message is sent. Design: `docs/cloud-deploy-pipeline.md`.

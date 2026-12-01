@@ -1,6 +1,6 @@
 # 무거운 응답 미리 계산 (Free CPU 대응 안 A) — 설계
 
-상태: 설계 확인 대기 · 작성 2026-11-27 · 상위 문서 `docs/free-plan-cpu.md`
+상태: 운영 중 · 남은 확인: 12/5(토) 주간보 · 작성 2026-11-27, 정리 2026-12-01 · 상위 문서 `docs/free-plan-cpu.md`
 
 ## 배경
 
@@ -739,3 +739,48 @@ A를 먼저 하고 운영에서 잰다. 그래도 첫 요청이 10ms를 넘으�
 - 완료 기준(첫 요청 10ms 미만): 충족하지 못했다.
 - 변경은 유지한다. 응답과 전송 규칙이 같고, 경과 시간이 줄었기 때문이다.
 - 남은 선택지: B(긴 답장 줄이기), C(webhook 응답으로 답장), D(현 상태 유지·감시), E(유료)
+
+### 결정: D — 현 상태로 운영하며 감시 (사용자 결정 2026-12-01)
+
+- 새 인스턴스 첫 실행 비용(요청당 약 9~17ms)은 코드 수정으로 줄이기 어렵다고 보고 받아들인다.
+- 한도 초과로 끊긴 요청(`exceededResources`)이 1건이라도 나오면 유료(Workers Paid, 월 $5) 전환을 검토한다.
+- B(긴 답장 줄이기)와 C(webhook 응답으로 답장)는 하지 않는다.
+
+## 7단계: 결과 요약과 운영 방법 (2026-12-01)
+
+### 결과 요약
+
+| 요청 | 시작 전 (11/18~24) | 지금 |
+|---|---|---|
+| 일간보 (08:00) | 40~65ms | **9ms** (저장본) |
+| `/모으기`·`/추천`·`/weekly` | 23~40ms | 7~20ms (저장 결과). 결과가 2시간을 넘었을 때 첫 요청만 30~40ms |
+| `/help` | 9ms | 9~17ms (첫 실행 비용 흔들림) |
+| 보고서 15분 전 요청·빈 실행 | — | 2~4ms |
+| 한도 초과로 끊긴 요청 | 0 | 0 |
+
+### 구성
+
+| 구성 요소 | 역할 |
+|---|---|
+| `precompute.yml` (Actions) | `/모으기`·`/weekly`·`/추천` 답장, 그날 보고서, 공개 신호를 계산해 `cloud_precomputed`·시세 캐시에 저장한다. |
+| Worker 재계산 요청 | 계획 변경 뒤, 저장 결과를 못 쓴 명령 뒤, 보고서 15분 전(평일 07:45, 토 08:45 KST)에 `precompute.yml`을 실행시킨다. 토큰은 Worker secret `GITHUB_DISPATCH_TOKEN`이다. |
+| GitHub 예약 실행(매시간) | 보조 수단이다. 실제로는 하루 몇 번만 돈다. |
+| Worker 사용 조건 | 결과가 있고, 지문이 같고, 2시간 이내이고, 보고서는 기간 키가 같을 때만 쓴다. 아니면 예전처럼 직접 계산한다. |
+| cron (계정 Free 한도 5개) | `0,45 22-23 * * SUN-FRI`, `0 0 * * SAT` (`deploy/cloudflare-js/cron.production.json`) |
+
+### 운영 방법
+
+- **매주 점검 (월요일 권장):** Actions → Deploy Worker → `metrics`를 실행한다.
+  - "상태별" 표에 `exceededResources`가 있으면 유료 전환을 검토한다.
+  - 요청별로 보려면 `logs`를 실행한다. 명령 이름과 `pre=hit|miss`, `dispatch=ok|fail|off`가 같은 줄에 나온다.
+- **`dispatch=fail`이 계속 나올 때:** GitHub 토큰이 만료됐거나 권한이 바뀐 것이다. 새 fine-grained token(저장소 `account-bot-public`, Actions 읽기·쓰기)을 만들어 Cloudflare Worker secret `GITHUB_DISPATCH_TOKEN`을 바꾼다. 그동안 봇은 직접 계산으로 계속 동작한다.
+- **`precompute`가 `중단: Worker secret …`로 끝날 때:** Worker에 이 작업이 재현할 수 없는 secret이 추가된 것이다. 그 값이 계산에 쓰이는지 확인한 뒤 `scripts/cloud/precompute-run.mjs`의 허용 목록이나 계산 방식을 고친다.
+- **미리 계산을 끄고 싶을 때:** Actions에서 `Precompute replies` workflow를 비활성화한다. 2시간 뒤부터 모든 응답이 직접 계산으로 돌아간다. 테이블은 남겨 둬도 된다.
+- **되돌리기:** Deploy Worker `rollback`에 직전 버전 ID를 넣는다. 버전 이력은 `docs/cloud-deploy-pipeline.md`에 있다.
+- **GitHub 예약 실행의 60일 규칙:** 공개 저장소에 60일 동안 커밋이 없으면 GitHub가 예약 실행을 끈다. Worker의 재계산 요청은 이와 상관없이 동작한다.
+
+### 남은 이슈
+
+- 12/5(토) 주간보: 08:45 `dispatch=ok` → 09:00 `cmd=weekly`, `pre=hit` 확인
+- `/추천적용`, `/policy`(12ms), `/assets` 등은 직접 계산한다. 끊긴 요청이 생기면 다시 본다.
+- 토 08:30 `weekly_valuation` 작업은 cron이 없어 예전부터 실행되지 않는다(이번 변경과 무관, 기록만).
