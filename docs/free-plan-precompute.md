@@ -604,3 +604,18 @@ Cloudflare Worker
   - 08:00 `cmd=daily`, `pre=hit`
   - 일간보 1회 도착
   - CPU
+
+### 6단계 운영 확인 (2026-12-01 화, Actions `logs` + `precompute` run #9)
+
+| 시각 (KST) | 실행 | CPU | 기록 |
+|---|---|---|---|
+| 07:00 | 넓힌 트리거의 빈 실행 | 2ms | 없음 |
+| 07:45 | 재계산 요청 | 4ms | `cmd=precompute_request`, `dispatch=ok` |
+| 07:45~07:47 | Actions `precompute` run #9 (`workflow_dispatch`) | — | 신호 47개 모두 최신(갱신 0, 실패 0), 명령 3종·`daily_report` 저장, D1 조회 260회, 63초 |
+| 08:00 | 일간보 | **9ms** | `cmd=daily`, `pre=hit` |
+| 08:45 | 빈 실행 | 2ms | 없음 |
+
+- 일간보 CPU: 이전 32~40ms → 9ms. 처음으로 10ms 미만이다.
+- 일간보는 사용자에게 한 번 도착했다(사용자 확인).
+- 빈 실행은 2ms다.
+- **6단계 일간보 부분 완료.** 주간보(토 08:45 요청 → 09:00 `pre=hit`)는 12/5 토요일에 확인한다.
