@@ -43,13 +43,15 @@ function meritzProvider(db, now) {
 }
 
 export async function createOperatingGateway(env, { now = () => new Date().toISOString(),
-  fetcher = fetch, marketProvider = null } = {}) {
+  fetcher = fetch, marketProvider = null, cutover: known } = {}) {
   if (!env?.DB) throw new TypeError('D1 binding unavailable');
   const brokerConfigured = [env.KIWOOM_MAIN_APP_KEY, env.KIWOOM_MAIN_APP_SECRET, env.KIWOOM_MAIN_ACCOUNT_ALIAS];
   if (brokerConfigured.some(Boolean) && !brokerConfigured.every(Boolean)) {
     throw new TypeError('partial read-only Kiwoom binding');
   }
-  const cutover = await env.DB.prepare('SELECT * FROM cloud_cutover WHERE singleton=1').first();
+  // The Worker passes the cutover row it has just checked; read it otherwise.
+  const cutover = known !== undefined ? known :
+    await env.DB.prepare('SELECT * FROM cloud_cutover WHERE singleton=1').first();
   const scope = env.KIWOOM_ACCUM_FINGERPRINT == null && cutover?.scope_fingerprint === null
     ? null : requiredFingerprint(env.KIWOOM_ACCUM_FINGERPRINT);
   if (cutover && (cutover.scope_fingerprint !== scope || cutover.portfolio_id !== Number(env.CLOUD_PORTFOLIO_ID))) {

@@ -23,11 +23,14 @@ const FINGERPRINT_SQL = `SELECT
   (SELECT coalesce(max(epoch || ':' || state || ':' || edits_enabled || ':' || sends_enabled), '-')
     FROM cloud_cutover) AS cutover`;
 
-export async function inputFingerprint(db) {
-  const row = await db.prepare(FINGERPRINT_SQL).first();
+function fingerprintText(row) {
   if (!row) throw new Error('input fingerprint unavailable');
   return ['plans', 'revisions', 'scope', 'archive', 'policy', 'thesis', 'manual', 'cutover']
     .map(key => `${key}=${row[key]}`).join(';');
+}
+
+export async function inputFingerprint(db) {
+  return fingerprintText(await db.prepare(FINGERPRINT_SQL).first());
 }
 
 // A stored reply, or null when the Worker must compute it itself: no row (or no
@@ -35,15 +38,20 @@ export async function inputFingerprint(db) {
 // the future, or for another report period.
 export async function usablePrecomputed(db, kind, { now, periodKey = '' }) {
   if (!KINDS.includes(kind)) throw new TypeError('unknown precomputed kind');
+  // The stored row and the current fingerprint in one round trip.
   let row;
+  let current;
   try {
-    row = await db.prepare(`SELECT period_key, input_fingerprint, computed_at, body
-      FROM cloud_precomputed WHERE kind = ?`).bind(kind).first();
+    const [stored, fingerprint] = await db.batch([db.prepare(`SELECT period_key,
+      input_fingerprint, computed_at, body FROM cloud_precomputed WHERE kind = ?`).bind(kind),
+    db.prepare(FINGERPRINT_SQL).bind()]);
+    row = stored.results[0];
+    current = fingerprintText(fingerprint.results[0]);
   } catch { return null; }
   if (!row || row.period_key !== periodKey || typeof row.body !== 'string' || !row.body) return null;
   const age = Date.parse(now) - Date.parse(row.computed_at);
   if (!Number.isFinite(age) || age < 0 || age > MAX_AGE_MS) return null;
-  if (row.input_fingerprint !== await inputFingerprint(db)) return null;
+  if (row.input_fingerprint !== current) return null;
   return { body: row.body, computedAt: row.computed_at };
 }
 

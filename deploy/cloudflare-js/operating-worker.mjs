@@ -61,19 +61,26 @@ async function boundedBody(request) {
   return body;
 }
 
-async function outboxRows(db, prefix) {
-  const { results } = await db.prepare(`SELECT event_key, destination_key,
-    payload_json, status FROM cloud_outbox WHERE event_key LIKE ?`)
-    .bind(`${prefix}%`).all();
+function outboxStatement(db, prefix) {
+  return db.prepare(`SELECT event_key, destination_key,
+    payload_json, status FROM cloud_outbox WHERE event_key LIKE ?`).bind(`${prefix}%`);
+}
+
+function outboxResults(results, prefix) {
   return results.filter(row => row.event_key.startsWith(prefix) &&
     /^\d+$/.test(row.event_key.slice(prefix.length)))
     .sort((a, b) => Number(a.event_key.slice(prefix.length)) -
       Number(b.event_key.slice(prefix.length)));
 }
 
+async function outboxRows(db, prefix) {
+  return outboxResults((await outboxStatement(db, prefix).all()).results, prefix);
+}
+
+// `rows` lets a caller that has just read the outbox deliver from that read.
 async function deliverRows(db, prefix, config, destination, fetcher, now,
-  { d1Budget = null, externalBudget = null } = {}) {
-  const rows = await outboxRows(db, prefix);
+  { d1Budget = null, externalBudget = null, rows: known = null } = {}) {
+  const rows = known || await outboxRows(db, prefix);
   // Another invocation may have won the claim with a different chunk count.
   // This read is already charged; reserve writes against the stored rows.
   const pending = rows.filter(row => row.status === 'PENDING').length;
@@ -142,7 +149,11 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
         return new Response('not found', { status: 404 });
       }
       let config;
-      try { config = operatingConfig(env); if (requireCutover) await requireActiveCutover(env, config); } catch { return new Response('unavailable', { status: 503 }); }
+      let cutover;
+      try {
+        config = operatingConfig(env);
+        if (requireCutover) cutover = await requireActiveCutover(env, config);
+      } catch { return new Response('unavailable', { status: 503 }); }
       const body = await boundedBody(request);
       if (!body) return new Response('invalid update', { status: 413 });
       const headerEntries = [...request.headers.entries()];
@@ -153,15 +164,17 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
       const destination = String(chatId);
       const prefix = `update:${id}:`;
       try {
-        const existing = await outboxRows(config.db, prefix);
+        // One round trip: a stored reply for this update, and whether it was claimed.
+        const [outbox, claims] = await config.db.batch([outboxStatement(config.db, prefix),
+          config.db.prepare(`SELECT update_id FROM cloud_update_claims
+            WHERE update_id = ?`).bind(id)]);
+        const existing = outboxResults(outbox.results, prefix);
         if (existing.length) {
-          await deliverRows(config.db, prefix, config, destination, fetcher, now);
+          await deliverRows(config.db, prefix, config, destination, fetcher, now, { rows: existing });
           return new Response('accepted');
         }
-        const claim = await config.db.prepare(`SELECT update_id FROM cloud_update_claims
-          WHERE update_id = ?`).bind(id).first();
-        if (claim) return new Response('unavailable', { status: 503 });
-        const gateway = await gatewayFactory(env, config);
+        if (claims.results.length) return new Response('unavailable', { status: 503 });
+        const gateway = await gatewayFactory(env, config, cutover ? { cutover } : undefined);
         const result = await routeUpdate({ headerEntries, body, secret: config.secret,
           allowedUserIds: config.users, gateway, atomicDelivery: true, now });
         if (result.status === 'IGNORED') return new Response('ignored');
@@ -170,10 +183,9 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
           await enqueueUpdateChunks(config.db, id, destination,
             splitTelegramMessage(result.reply), now());
         }
-        if (!(await outboxRows(config.db, prefix)).length) {
-          return new Response('unavailable', { status: 503 });
-        }
-        await deliverRows(config.db, prefix, config, destination, fetcher, now);
+        const stored = await outboxRows(config.db, prefix);
+        if (!stored.length) return new Response('unavailable', { status: 503 });
+        await deliverRows(config.db, prefix, config, destination, fetcher, now, { rows: stored });
         // After the reply: a plan change or a computed-here precomputed command
         // asks Actions for fresh stored replies. Never delays or fails the reply.
         if (result.mutationAttempted || result.precomputeMiss) {

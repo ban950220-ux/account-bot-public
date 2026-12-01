@@ -20,6 +20,7 @@ import { asOfLine } from '../deploy/cloudflare-js/precomputed-store.mjs';
 import { main as runPrecompute, unexpectedSecrets } from '../scripts/cloud/precompute-run.mjs';
 import { dispatchConfig } from '../deploy/cloudflare-js/precompute-dispatch.mjs';
 import { logTag } from '../deploy/cloudflare-js/command-router.mjs';
+import { createD1QueryBudget } from '../deploy/cloudflare-js/d1-budget.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ACCOUNT = 'a'.repeat(32);
@@ -447,4 +448,35 @@ test('scheduled reports use a stored copy when valid and never fetch public data
   assert.ok(sent.length > 0 && !sent.join('').includes(marker));
   assert.deepEqual(logged.splice(0), ['cmd=weekly', 'pre=miss']);
   assert.equal(dispatches.length, 1);
+});
+
+test('a webhook reply costs the fewest D1 round trips the delivery rules allow', async t => {
+  const { db, env } = await fixture(t);
+  const clock = { now: '2026-11-20T00:00:00.000Z' };
+  await seedPlans(db, env, clock);
+  clock.now = '2026-11-26T23:00:00.000Z';
+  const result = await computeAll(env, { now: () => '2026-11-26T22:46:00.000Z', fetcher: async () => assert.fail() });
+  await storePrecomputed(db, result.items);
+  const sent = [];
+  const worker = createOperatingWorker({ requireCutover: true, now: () => clock.now,
+    fetcher: async (_url, options) => { sent.push(JSON.parse(options.body).text);
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: sent.length } }) }; },
+    gatewayFactory: (e, _c, o) => createOperatingGateway(e, { ...o, now: () => clock.now }) });
+  let id = 9800;
+  const calls = async text => {
+    const budget = createD1QueryBudget(db, 1000);
+    sent.length = 0;
+    assert.equal((await worker.fetch(request(id++, text), { ...env, DB: budget.db })).status, 200);
+    return budget.used;
+  };
+  // cutover, outbox+claim (one batch), save reply (batch), read it back, begin/finish per chunk.
+  assert.equal(await calls('/help'), 4 + 2 * sent.length);
+  assert.equal(sent.length, 1);
+  // A stored reply adds one batch: the row and the fingerprint together.
+  assert.equal(await calls('/모으기'), 5 + 2 * sent.length);
+  assert.match(sent[0], /^🕘/);
+  // A replayed update delivers from the single read and sends nothing again.
+  id -= 1;
+  assert.equal(await calls('/모으기'), 2);
+  assert.equal(sent.length, 0);
 });
