@@ -5,7 +5,8 @@ import { dueJobs, precomputeDue } from '../deploy/cloudflare-js/boundary.mjs';
 
 const plan = JSON.parse(readFileSync(new URL('../deploy/cloudflare-js/cron.production.json', import.meta.url)));
 const vars = JSON.parse(readFileSync(new URL('../deploy/cloudflare-js/wrangler.production.json', import.meta.url))).vars;
-const BEFORE = ['0 23 * * SUN-THU', '0 0 * * SAT'];
+// Triggers on the Worker before this plan (the widened Free-plan trigger).
+const BEFORE = ['0,45 22-23 * * SUN-FRI', '0 0 * * SAT'];
 const DAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
 
 // The subset of cron syntax these triggers use: numbers, lists, ranges, '*', day names.
@@ -28,8 +29,7 @@ function fires(expression, at) {
 }
 const anyFires = (list, at) => list.some(expression => fires(expression, at));
 
-test('the cron plan fits the Free account limit and keeps every report minute', () => {
-  assert.equal(plan.crons.length, 2, 'no more triggers than before');
+test('every report and precompute minute fires, and no other minute does', () => {
   const config = [vars.REPORT_TIMEZONE, vars.DAILY_REPORT_TIME, vars.WEEKLY_REPORT_TIME, Number(vars.WEEKLY_REPORT_WEEKDAY)];
   let reports = 0;
   let requests = 0;
@@ -41,21 +41,22 @@ test('the cron plan fits the Free account limit and keeps every report minute', 
     const jobs = dueJobs(iso, ...config).filter(job => job !== 'weekly_valuation');
     const request = precomputeDue(iso, ...config);
     const now = anyFires(plan.crons, at);
-    if (anyFires(BEFORE, at)) assert.ok(now, `a minute the old triggers covered is kept: ${iso}`);
     if (jobs.length) { assert.ok(now, `report minute fires: ${iso}`); reports += 1; }
     if (request) { assert.ok(now, `precompute request minute fires: ${iso}`); requests += 1; }
+    if ((jobs.length || request) && !anyFires(BEFORE, at)) assert.fail(`not covered before either: ${iso}`);
     if (now && !jobs.length && !request) idle += 1;
   }
   // 10 weekday daily reports and 2 weekly reports; one request before each.
   assert.equal(reports, 12);
   assert.equal(requests, 12);
-  // Extra firings: they only read the cutover row and return.
-  assert.equal(idle, 6 * 4 * 2 + 2 - reports - requests);
+  assert.equal(idle, 0);
 });
 
 test('every trigger on the Worker before the change is kept or explicitly replaced', () => {
   for (const expression of BEFORE) {
-    const kept = plan.crons.includes(expression) || plan.crons.includes(plan.replaces?.[expression]);
+    const replacements = [plan.replaces?.[expression] ?? []].flat();
+    const kept = plan.crons.includes(expression) ||
+      (replacements.length > 0 && replacements.every(item => plan.crons.includes(item)));
     assert.ok(kept, expression);
   }
 });
