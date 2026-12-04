@@ -157,6 +157,24 @@ jobs:
           jq -r '.data.viewer.accounts[0].byStatus[] | "\(.dimensions.status) 요청 \(.sum.requests) 외부호출 \(.sum.subrequests) P50 \(.quantiles.cpuTimeP50/1000) P75 \(.quantiles.cpuTimeP75/1000) P99 \(.quantiles.cpuTimeP99/1000) 최대 \(.max.cpuTime/1000)"' <<<"$out"
           echo "== 15분 단위"
           jq -r '.data.viewer.accounts[0].byTime[] | "\(.dimensions.datetimeFifteenMinutes) \(.dimensions.status) 요청 \(.sum.requests) 외부호출 \(.sum.subrequests) P50 \(.quantiles.cpuTimeP50/1000) 최대 \(.max.cpuTime/1000)"' <<<"$out"
+          # D1 rows read per day (this database vs. the rest of the account) and the
+          # heaviest statements of this database. SQL is parameterized: no values.
+          db_id=$(jq -r '.d1_databases[0].database_id' "$CONFIG")
+          day=$(date -u -d '7 days ago' +%Y-%m-%d)
+          q2='query($a:String!,$d:Date!,$s:Time!,$db:String!){viewer{accounts(filter:{accountTag:$a}){
+            byDay: d1AnalyticsAdaptiveGroups(limit:1000,filter:{date_geq:$d}){
+              dimensions{date databaseId} sum{readQueries writeQueries rowsRead rowsWritten}}
+            top: d1QueriesAdaptiveGroups(limit:12,filter:{datetime_geq:$s,databaseId:$db},orderBy:[sum_rowsRead_DESC]){
+              dimensions{query} sum{rowsRead} count}}}}'
+          out2=$(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'content-type: application/json' \
+            --data "$(jq -cn --arg q "$q2" --arg a "$CLOUDFLARE_ACCOUNT_ID" --arg d "$day" --arg s "$since" --arg db "$db_id" \
+              '{query:$q,variables:{a:$a,d:$d,s:$s,db:$db}}')" https://api.cloudflare.com/client/v4/graphql)
+          jq -e '.errors == null' <<<"$out2" >/dev/null || { jq -c '[.errors[]?.message]' <<<"$out2"; exit 1; }
+          echo "== D1 하루 읽은 행 수 (이 DB / 계정의 나머지 DB)"
+          jq -r --arg db "$db_id" '.data.viewer.accounts[0].byDay | group_by(.dimensions.date)[] |
+            "\(.[0].dimensions.date) 이 DB \([.[] | select(.dimensions.databaseId == $db) | .sum.rowsRead] | add // 0)행 (조회 \([.[] | select(.dimensions.databaseId == $db) | .sum.readQueries] | add // 0)회) · 나머지 \([.[] | select(.dimensions.databaseId != $db) | .sum.rowsRead] | add // 0)행"' <<<"$out2"
+          echo "== 이 DB에서 많이 읽은 SQL (최근 7일, 앞 120자)"
+          jq -r '.data.viewer.accounts[0].top[] | "\(.sum.rowsRead)행 \(.count)회 \(.dimensions.query | gsub("\\s+"; " ") | .[0:120])"' <<<"$out2"
 
       # Per-invocation CPU from Workers Logs (read-only). The repository is public,
       # so only timestamps, event type, outcome and CPU/wall times are printed;
