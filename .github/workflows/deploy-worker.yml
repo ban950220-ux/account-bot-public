@@ -193,6 +193,17 @@ jobs:
              ([$ev[] | (.["$metadata"].message // .source.message // .message // "") |
                tostring | select(test("^(cmd=[a-z_]{1,40}|pre=(hit|miss)|dispatch=(ok|fail|off))$"))] | unique | join(","))]
             | @tsv' <<<"$json" | sort | head -100
+          echo "== 오류 요청 (오류 종류·메시지만, 200자까지)"
+          # Error text from this code carries no plan data; D1 errors name SQL objects only.
+          jq -r '[.result.invocations | if type == "object" then .[] else . end] |
+            map(if type == "array" then . else [.] end) | .[] | . as $ev |
+            ($ev | map(select(.["$workers"].cpuTimeMs != null)) | first) as $inv |
+            select($inv != null and ($inv["$workers"].outcome // "ok") != "ok") |
+            ($inv.timestamp | tonumber / 1000 + 32400 | floor | strftime("%m/%d %H:%M:%S")) + " " +
+            ([$ev[] | .. | objects | to_entries[] |
+              select(.key | test("^(error|message|name|level|exception|stack)$"; "i")) |
+              select(.value | type == "string") |
+              "\(.key)=\(.value | .[0:200])"] | unique | join(" | "))' <<<"$json" | sed -E "$REDACT"
 
       # Cron triggers from deploy/cloudflare-js/cron.production.json. Every trigger on
       # the Worker now must still be in the file, or be named in its 'replaces' map
