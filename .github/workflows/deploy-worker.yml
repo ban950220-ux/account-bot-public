@@ -173,6 +173,10 @@ jobs:
           echo "== D1 하루 읽은 행 수 (이 DB / 계정의 나머지 DB)"
           jq -r --arg db "$db_id" '.data.viewer.accounts[0].byDay | group_by(.dimensions.date)[] |
             "\(.[0].dimensions.date) 이 DB \([.[] | select(.dimensions.databaseId == $db) | .sum.rowsRead] | add // 0)행 (조회 \([.[] | select(.dimensions.databaseId == $db) | .sum.readQueries] | add // 0)회) · 나머지 \([.[] | select(.dimensions.databaseId != $db) | .sum.rowsRead] | add // 0)행"' <<<"$out2"
+          echo "== DB별 7일 읽은 행 수 (DB ID 앞 8자리)"
+          jq -r '.data.viewer.accounts[0].byDay | group_by(.dimensions.databaseId) |
+            map({id: .[0].dimensions.databaseId[0:8], rows: ([.[].sum.rowsRead] | add), q: ([.[].sum.readQueries] | add)}) |
+            sort_by(-.rows)[] | "\(.id) \(.rows)행 (조회 \(.q)회)"' <<<"$out2"
           echo "== 이 DB에서 많이 읽은 SQL (최근 7일, 앞 120자)"
           jq -r '.data.viewer.accounts[0].top[] | "\(.sum.rowsRead)행 \(.count)회 \(.dimensions.query | gsub("\\s+"; " ") | .[0:120])"' <<<"$out2"
 
