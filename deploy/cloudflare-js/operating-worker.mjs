@@ -188,7 +188,7 @@ export function createOperatingWorker({ gatewayFactory, fetcher = fetch,
         await deliverRows(config.db, prefix, config, destination, fetcher, now, { rows: stored });
         // After the reply: a plan change or a computed-here precomputed command
         // asks Actions for fresh stored replies. Never delays or fails the reply.
-        if (result.mutationAttempted || result.precomputeMiss) {
+        if (result.mutationAttempted || result.precomputeMiss || result.planChanged) {
           const asked = dispatchConfig(env) ? requestPrecompute(env, fetcher)
             .then(ok => logTag('dispatch', ok ? 'ok' : 'fail')) : Promise.resolve(logTag('dispatch', 'off'));
           if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(asked);

@@ -124,6 +124,81 @@ export async function weeklyExtras(gateway, plans) {
   }
 }
 
+// '5.000…' → '5', '7.50' → '7.5' (stored weights carry 28 decimal places).
+const percentText = value => String(value).includes('.') ? String(value).replace(/\.?0+$/, '') : String(value);
+const ADD_PREFIX = /^\/(?:모으기추가|recurring_add)(?:@[A-Za-z0-9_]+)?(?=\s|$)/i;
+const ADD_LIMIT = 30;
+const ADD_USAGE = '사용법: <code>/모으기추가 AMD 2000</code> (숫자만 쓰면 원) · ' +
+  '<code>/모으기추가 AMD 20USD</code> · 목표 비중은 선택: <code>/모으기추가 AMD 2000 5%</code>\n' +
+  '여러 종목은 한 줄에 하나씩 보내 주세요.';
+
+// `TICKER AMOUNT[KRW|USD|원] [WEIGHT%] [memo]`. A bare amount is in won.
+function parseAddLine(line, positions) {
+  const tokens = line.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return { error: ADD_USAGE };
+  let [market, ticker] = instrumentParts(tokens[0], positions);
+  if (!/^[A-Z0-9.-]{1,20}$/.test(ticker)) return { error: '종목 이름을 확인해 주세요.' };
+  if (!tokens[0].includes(':') && !/^\d+$/.test(tokens[0]) &&
+      !positions.some(p => p.instrument.ticker === ticker)) market = 'US';
+  const instrumentCurrency = KR_MARKETS.has(market) ? 'KRW' : US_MARKETS.has(market) ? 'USD' : null;
+  if (!instrumentCurrency) return { error: '지원 시장을 명시해 주세요: US 또는 KOSPI/KOSDAQ.' };
+  const amountMatch = /^(\d[\d,]*(?:\.\d+)?)(USD|KRW|원)?$/i.exec(tokens[1]);
+  if (!amountMatch) return { error: '금액은 2000, 2000원, 20USD처럼 입력해 주세요.' };
+  const amount = amountMatch[1].replaceAll(',', '');
+  const currency = amountMatch[2]?.toUpperCase() === 'USD' ? 'USD' : 'KRW';
+  const weightMatch = /^(\d+(?:\.\d+)?)%$/.exec(tokens[2] || '');
+  const targetWeightPct = weightMatch ? weightMatch[1] : null;
+  if (compare(decimal(amount), decimal('0')) <= 0) return { error: '금액은 0보다 커야 합니다.' };
+  if (targetWeightPct !== null && compare(decimal(targetWeightPct), decimal('100')) > 0) {
+    return { error: '목표 비중은 0~100%여야 합니다.' };
+  }
+  if (currency === 'USD' && KR_MARKETS.has(market)) return { error: '한국 종목 적립금은 KRW로 입력해 주세요.' };
+  return { market, ticker, amount, currency, instrumentCurrency, targetWeightPct,
+    memo: tokens.slice(weightMatch ? 3 : 2).join(' ') };
+}
+
+const ADD_FAILURES = new Map([
+  ['archived plan must be restored before it is edited', '보관된 계획입니다. /모으기복원 으로 먼저 되살려 주세요.'],
+  ['existing listing requires explicit recurring_set plan key', '같은 종목의 다른 계획이 있습니다. /모으기설정 으로 바꿔 주세요.'],
+  ['explicit supported instrument/budget currency pair required', '기존 계획과 통화가 다릅니다.'],
+]);
+
+// Each line is saved on its own (user decision 2026-12-17): good lines are added,
+// bad lines are reported. Line n uses its own mutation key, so a resent update
+// replays the lines already saved instead of adding them twice.
+async function addPlansBatch(lines, gateway, updateId, signal, delivery) {
+  if (lines.length > ADD_LIMIT) {
+    return `한 번에 ${ADD_LIMIT}줄까지 추가할 수 있습니다. 나눠서 보내 주세요. 추가된 것은 없습니다.`;
+  }
+  requireGateway(gateway, 'createPlan');
+  requireGateway(gateway, 'listPlans');
+  const positions = gateway.lastSnapshot?.positions || [];
+  const before = new Set((await gateway.listPlans(false)).map(plan => plan.planKey));
+  const saved = [];
+  const failed = [];
+  for (const [index, line] of lines.entries()) {
+    const fail = reason => failed.push(`${index + 1}번째 줄 <code>${html(line)}</code>: ${reason}`);
+    const parsed = parseAddLine(line, positions);
+    if (parsed.error) { fail(parsed.error.split('\n')[0]); continue; }
+    mutationAllowed(signal);
+    try {
+      const plan = await gateway.createPlan({ ...parsed, mutationKey: `update:${updateId}:${index + 1}` });
+      saved.push({ plan, existed: before.has(`manual:${parsed.market}:${parsed.ticker}`) });
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      fail(ADD_FAILURES.get(error?.message) || '저장하지 못했습니다.');
+    }
+  }
+  if (saved.length && delivery) delivery.planChanged = true;
+  const label = plan => `${plan.instrument.market}:${plan.instrument.ticker}`;
+  return [`${saved.length ? '✅' : '⚠️'} <b>모으기 ${saved.length}종목 저장</b>` +
+      (failed.length ? ` · 실패 ${failed.length}줄` : ''),
+    ...saved.map(({ plan, existed }) => `<b>${html(label(plan))}</b> 매일 ${money(plan.dailyAmount, plan.currency)}` +
+      (plan.targetWeightPct != null ? ` · 목표 ${percentText(plan.targetWeightPct)}%` : '') + (existed ? ' (기존 계획 변경)' : '')),
+    ...(failed.length ? ['', ...failed] : []),
+    '', '종목 메타데이터는 사용자 입력이며 검증 전입니다. 환전·주문은 실행되지 않습니다.'].join('\n');
+}
+
 const SET_PREFIX = /^\/(?:모으기설정|recurring_set)(?:@[A-Za-z0-9_]+)?(?=\s|$)/i;
 const SET_LIMIT = 30;
 const SET_USAGE = '한 줄에 하나씩 보내 주세요.\n<code>/모으기설정 QQQ 4000</code>\n' +
@@ -490,34 +565,21 @@ async function replyFor(parsed, gateway, updateId, signal, delivery) {
         targetWeightPct: target?.targetWeightPct ?? null }));
   }
   if (command === 'recurring_add') {
-    if (args.length < 3) return '사용법: <code>/recurring_add AMD 20USD 8%</code>';
-    let [market, ticker] = instrumentParts(args[0], gateway.lastSnapshot?.positions || []);
-    if (!args[0].includes(':') && !/^\d+$/.test(args[0]) &&
-        !(gateway.lastSnapshot?.positions || []).some(p => p.instrument.ticker === ticker)) market = 'US';
-    const instrumentCurrency = KR_MARKETS.has(market) ? 'KRW' : US_MARKETS.has(market) ? 'USD' : null;
-    if (!instrumentCurrency) return '지원 시장을 명시해 주세요: US 또는 KOSPI/KOSDAQ.';
-    const amountMatch = /^(\d+(?:\.\d+)?)(USD|KRW)$/i.exec(args[1]);
-    const weightMatch = /^(\d+(?:\.\d+)?)%$/.exec(args[2]);
-    if (!amountMatch || !weightMatch) {
-      return '금액은 20USD/10000KRW, 목표는 8% 형식이어야 합니다.';
-    }
-    const currency = amountMatch[2].toUpperCase();
-    if (compare(decimal(amountMatch[1]), decimal('0')) <= 0 ||
-        compare(decimal(weightMatch[1]), decimal('100')) > 0) {
-      return '금액은 0보다 커야 하고 목표 비중은 0~100%여야 합니다.';
-    }
-    if (currency === 'USD' && KR_MARKETS.has(market)) {
-      return '한국 종목 적립금은 KRW로 입력해 주세요.';
-    }
+    // One plan per line; the first may follow the command on the same line.
+    const lines = raw.split(/\r?\n/).map(line => line.trim().replace(ADD_PREFIX, '').trim())
+      .filter(Boolean);
+    if (lines.length > 1) return addPlansBatch(lines, gateway, updateId, signal, delivery);
+    const parsed = parseAddLine(lines[0] || '', gateway.lastSnapshot?.positions || []);
+    if (parsed.error) return parsed.error;
     requireGateway(gateway, 'createPlan');
     mutationAllowed(signal);
     if (delivery) delivery.mutationAttempted = true;
     const render = plan => `✅ <b>${html(`${plan.instrument.market}:${plan.instrument.ticker}`)}</b> ` +
       `로컬 적립 계획을 저장했습니다.\n매일 ${money(plan.dailyAmount, plan.currency)}` +
-      ` · 목표 ${plan.targetWeightPct}%\n종목 메타데이터는 사용자 입력이며 검증 전입니다. 환전·주문은 실행되지 않습니다.`;
-    const plan = await gateway.createPlan({ market, ticker, amount: amountMatch[1],
-      currency, instrumentCurrency, targetWeightPct: weightMatch[1], memo: args.slice(3).join(' '),
-      mutationKey: `update:${updateId}`, delivery: delivery && { ...delivery, render } });
+      (plan.targetWeightPct != null ? ` · 목표 ${percentText(plan.targetWeightPct)}%` : '') +
+      '\n종목 메타데이터는 사용자 입력이며 검증 전입니다. 환전·주문은 실행되지 않습니다.';
+    const plan = await gateway.createPlan({ ...parsed, mutationKey: `update:${updateId}`,
+      delivery: delivery && { ...delivery, render } });
     return render(plan);
   }
   if (command === 'recurring_set') {
@@ -689,6 +751,7 @@ export async function routeUpdate({ headerEntries, body, secret, allowedUserIds,
     const reply = await replyFor(parsed, gateway, updateId, signal, delivery);
     return { status: reply === null ? 'IGNORED' : 'READY', updateId, reply,
       ...(precomputeMiss ? { precomputeMiss } : {}),
+      ...(delivery?.planChanged ? { planChanged: true } : {}),
       ...(atomicDelivery ? { mutationAttempted: Boolean(delivery.mutationAttempted) } : {}) };
   } catch (error) {
     if (error?.name === 'AbortError') return { status: 'CANCELLED', updateId, reply: null };

@@ -137,7 +137,8 @@ export class SyntheticCloudGateway {
       market, ticker, assetType: 'EQUITY', currency: quoteCurrency },
     accountFingerprint: existing ? existing.accountFingerprint : this.scopeAccountFingerprint,
     source: 'TELEGRAM', amountCurrency: currency,
-    dailyAmount: amount, targetWeight: exact(divide28(decimal(targetWeightPct), decimal('100'))),
+    dailyAmount: amount, targetWeight: targetWeightPct == null ? null :
+      exact(divide28(decimal(targetWeightPct), decimal('100'))),
     enabled: true, timezoneName: this.timezoneName, startedAt: start,
     memo: planMemo };
     const staged = delivery && { ...delivery, reply: delivery.render(toDomain(state)) };
